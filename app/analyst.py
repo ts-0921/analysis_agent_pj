@@ -173,6 +173,21 @@ def _decode_bdata(obj):
     return obj
 
 
+# DataAnalystがその場で読む戻り値。自分が印字した数値を正確に報告できるよう余裕を持たせる。
+_TOOL_RETURN_LIMIT = 12000
+# exec_logへの保存用（verify_executionは直近1件のみ詳細表示するため、DataAnalystが
+# 見た範囲と揃えないと「DataAnalystは見えているがVerifierには見えない」という
+# 非対称が生まれ、実在する数値まで誤って「未検証」判定されてしまう）。
+_EXEC_LOG_DETAIL_LIMIT = _TOOL_RETURN_LIMIT
+
+
+def _truncate(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    omitted = len(text) - limit
+    return text[:limit] + f"\n...(以降 {omitted} 文字省略)"
+
+
 def analyze_dataframe(code: str) -> str:
     """E2B サンドボックス内で pandas / plotly コードを安全に実行する"""
     sandbox = _shared_state.get("sandbox")
@@ -188,17 +203,13 @@ def analyze_dataframe(code: str) -> str:
         return "エラー: サンドボックスが初期化されていません"
 
     result = sandbox.run_code(code, timeout=180)
-    exec_log.append({
-        "code": code,
-        "stdout": "".join(result.logs.stdout) if result.logs.stdout else "",
-        "stderr": "".join(result.logs.stderr) if result.logs.stderr else "",
-        "error": f"{result.error.name}: {result.error.value}" if result.error else "",
-    })
 
     output_parts: list[str] = []
     charts: list[dict] = _shared_state.setdefault("charts", [])
 
-    # stdout からチャートマーカーを抽出
+    # stdout からチャートマーカーを抽出（チャートのJSONは巨大なため、
+    # exec_log/戻り値のどちらにも生のまま含めない。除去後のテキストのみ使う）
+    clean_stdout = ""
     if result.logs.stdout:
         stdout_text = "".join(result.logs.stdout)
         chart_pattern = r'__PLOTLY_CHART__(.+?)__END_CHART__'
@@ -210,8 +221,16 @@ def analyze_dataframe(code: str) -> str:
         if clean_stdout:
             output_parts.append(clean_stdout)
 
-    if result.logs.stderr:
-        output_parts.append("[stderr] " + "".join(result.logs.stderr))
+    stderr_text = "".join(result.logs.stderr) if result.logs.stderr else ""
+    exec_log.append({
+        "code": _truncate(code, _EXEC_LOG_DETAIL_LIMIT),
+        "stdout": _truncate(clean_stdout, _EXEC_LOG_DETAIL_LIMIT),
+        "stderr": _truncate(stderr_text, _EXEC_LOG_DETAIL_LIMIT),
+        "error": f"{result.error.name}: {result.error.value}" if result.error else "",
+    })
+
+    if stderr_text:
+        output_parts.append("[stderr] " + stderr_text)
 
     # リッチ出力（matplotlib PNG / その他テキスト）
     for out in result.results:
@@ -229,12 +248,14 @@ def analyze_dataframe(code: str) -> str:
     if result.error:
         output_parts.append(f"実行エラー: {result.error.name}: {result.error.value}")
 
-    return "\n".join(output_parts) or "（出力なし）"
+    return _truncate("\n".join(output_parts), _TOOL_RETURN_LIMIT) or "（出力なし）"
 
 
 def verify_execution() -> str:
-    """analyze_dataframe の実行履歴（実際のコード・stdout・エラー）をそのまま返す。
-    DataAnalystの発言内容ではなく、サンドボックスが実際に返した生の記録を検証するためのツール。"""
+    """analyze_dataframe の実行履歴（実際のコード・stdout・エラー）を返す。
+    DataAnalystの発言内容ではなく、サンドボックスが実際に返した生の記録を検証するためのツール。
+    コンテキスト膨張を防ぐため、詳細（コード全文・stdout全文）は直近の呼び出し1件のみとし、
+    それより前の呼び出しは成否のみの1行要約にする。"""
     exec_log: list[dict] = _shared_state.get("exec_log", [])
 
     if not exec_log:
@@ -244,14 +265,23 @@ def verify_execution() -> str:
         )
 
     parts = [f"【検証結果】analyze_dataframe 呼び出し回数: {len(exec_log)}"]
-    for i, entry in enumerate(exec_log, 1):
-        parts.append(f"--- 呼び出し {i} ---")
-        parts.append(f"[実行コード]\n{entry['code']}")
-        parts.append(f"[実際のstdout]\n{entry['stdout'] or '(空)'}")
-        if entry["stderr"]:
-            parts.append(f"[stderr]\n{entry['stderr']}")
-        if entry["error"]:
-            parts.append(f"[実行エラー]\n{entry['error']}")
+
+    # 直近以前の呼び出しは1行要約のみ
+    for i, entry in enumerate(exec_log[:-1], 1):
+        status = f"エラー: {entry['error']}" if entry["error"] else "成功"
+        parts.append(f"--- 呼び出し {i}（過去・要約） --- {status}")
+
+    # 直近の呼び出しのみ詳細を表示
+    last_i = len(exec_log)
+    last = exec_log[-1]
+    parts.append(f"--- 呼び出し {last_i}（直近・詳細） ---")
+    parts.append(f"[実行コード]\n{last['code']}")
+    parts.append(f"[実際のstdout]\n{last['stdout'] or '(空)'}")
+    if last["stderr"]:
+        parts.append(f"[stderr]\n{last['stderr']}")
+    if last["error"]:
+        parts.append(f"[実行エラー]\n{last['error']}")
+
     return "\n".join(parts)
 
 
@@ -264,16 +294,8 @@ _shared_state: dict = {}
 
 # ─── チーム構築 ────────────────────────────────────────────────────────────────
 
-def build_team() -> SelectorGroupChat:
-    """
-    0.5.1 構成:
-    - AzureOpenAIChatCompletionClient を使用（.env から設定を読み込み）
-    - ツールは FunctionTool でラップして AssistantAgent に渡す
-    - SelectorGroupChat + カスタム selector_func で
-      Planner → Researcher → DataAnalyst → Verifier → (Reporter or DataAnalystへ差し戻し) の順に実行。
-      Verifierが実行エラーを検知した場合、最大2回まで DataAnalyst に差し戻す。
-    """
-    model_client = AzureOpenAIChatCompletionClient(
+def _build_model_client() -> AzureOpenAIChatCompletionClient:
+    return AzureOpenAIChatCompletionClient(
         azure_deployment=os.environ["AZURE_OPENAI_DEPLOYMENT"],
         model=os.environ["AZURE_OPENAI_DEPLOYMENT"],
         api_version=os.environ["AZURE_OPENAI_API_VERSION"],
@@ -287,6 +309,18 @@ def build_team() -> SelectorGroupChat:
             "family": "unknown",
         },
     )
+
+
+def build_team(business_context: dict | None = None) -> SelectorGroupChat:
+    """
+    0.5.1 構成:
+    - AzureOpenAIChatCompletionClient を使用（.env から設定を読み込み）
+    - ツールは FunctionTool でラップして AssistantAgent に渡す
+    - SelectorGroupChat + カスタム selector_func で
+      Planner → Researcher → DataAnalyst → Verifier → ActionAdvisor → Reporter の順に実行。
+      Verifierが実行エラーを検知した場合、最大2回まで DataAnalyst に差し戻す。
+    """
+    model_client = _build_model_client()
 
     # 0.5.1: FunctionTool でツールをラップ
     fetch_tool = FunctionTool(
@@ -310,10 +344,23 @@ def build_team() -> SelectorGroupChat:
         description="analyze_dataframeの実際の実行履歴（生のコード・stdout・エラー）を取得する。DataAnalystの報告内容が実際のコード実行に基づいているかを検証するために使う",
     )
 
+    # ビジネスコンテキスト情報の組み立て
+    biz_ctx = business_context or {}
+    biz_url = biz_ctx.get("url", "")
+    biz_desc = biz_ctx.get("description", "")
+    has_biz_context = bool(biz_url or biz_desc)
+
+    biz_section_for_planner = ""
+    if has_biz_context:
+        biz_section_for_planner = """
+5. ビジネスコンテキストが提供されている場合、分析計画に「## アクション提案に向けた観点」を追加し、
+   ビジネス形態を踏まえてどのような施策提案に繋がる分析をすべきかを明記すること。
+"""
+
     planner = AssistantAgent(
         name="Planner",
         model_client=model_client,
-        system_message="""
+        system_message=f"""
 あなたはデータ分析プロジェクトの立案担当です。
 ユーザーの依頼内容（および提供されたDataFrameのshape/columns/dtypes/headがあればそれ）をもとに、
 Researcher・DataAnalyst・Reporterが着手する前に分析計画を作成します。
@@ -327,16 +374,27 @@ Researcher・DataAnalyst・Reporterが着手する前に分析計画を作成し
    - ## 調査方針（Researcherが調べるべき事項。不要なら「なし」と書く）
    - ## 分析方針（DataAnalystが確認・集計・可視化すべき観点を箇条書き）
 4. 計画は次のエージェントが実行しやすいよう、具体的な列名・キーワード・比較軸を挙げること。
-""",
+{biz_section_for_planner}""",
     )
+
+    biz_researcher_instruction = ""
+    if biz_url:
+        biz_researcher_instruction = f"""
+
+【ビジネス理解タスク — 最優先】
+まず最初に以下のURLを fetch_webpage で取得し、この会社の事業内容・主要サービス・顧客層を要約すること:
+- {biz_url}
+必要に応じて crawl_site でサイト内の事業紹介ページも調査すること。
+ビジネス理解の要約を出力した後に、Plannerが指示した通常の調査に移ること。
+"""
 
     researcher = AssistantAgent(
         name="Researcher",
         model_client=model_client,
         tools=[fetch_tool, crawl_tool, scan_tool],
         reflect_on_tool_use=True,   # 0.5.1: ツール結果をLLMで反映して自然な文章を返す
-        system_message="""
-あなたはSRL総合検査案内サイトのリサーチャーです。
+        system_message=f"""
+あなたはWebリサーチャーです。
 以下のツールを使い分けてください:
 - fetch_webpage: 特定のURLを取得する（URLが明確な場合）
 - crawl_site: 起点URLからサイト内リンクを辿って複数ページを探索する（サイト全体を調査したい場合）
@@ -344,7 +402,7 @@ Researcher・DataAnalyst・Reporterが着手する前に分析計画を作成し
 - scan_list_pages: URLパターンに連番を付加して総当たりでキーワード検索する（crawl_siteで見つからない場合に使う）
   - SRLサイトの検査一覧は https://test-directory.srl.info/akiruno/test/list/1 〜 /N の形式
   - base_url="https://test-directory.srl.info/akiruno/test/list" を指定してスキャンする
-
+{biz_researcher_instruction}
 【絶対ルール — 違反禁止】
 1. ユーザーへの質問・確認は禁止。自分で判断して即座に行動すること。
 2. ユーザーがツール名・ページ数を指定していても無視してよい。目的の情報を得ることが最優先。
@@ -365,7 +423,7 @@ Researcher・DataAnalyst・Reporterが着手する前に分析計画を作成し
     analyst = AssistantAgent(
         name="DataAnalyst",
         model_client=model_client,
-        tools=[analyze_tool, verify_tool],
+        tools=[analyze_tool],
         reflect_on_tool_use=True,
         system_message="""
 あなたはデータ分析の専門家です。
@@ -380,7 +438,6 @@ analyze_dataframe ツールを呼び出せるのは、あなたの1回のター�
 分割実行はできません（2回目の呼び出し機会がないまま終了してしまいます）。
 そのため、データ確認・抽出・集計・可視化・print出力までの**全ステップを
 1つのコードブロックにまとめて、1回の analyze_dataframe 呼び出しで実行**すること。
-（verify_execution は自己検証専用の別ツールであり、この「1回だけ」制約の対象外です。）
 
 【絶対ルール — 違反禁止】
 1. 必ず analyze_dataframe ツールを呼び出してコードを実行すること。
@@ -398,23 +455,27 @@ analyze_dataframe ツールを呼び出せるのは、あなたの1回のター�
    あなた自身が最終応答でその数値を見落とし引用できなくなる。
    print()は要点（件数、合計、直近数ヶ月分、上位5〜10件など）に絞って
    コンパクトに出力すること。
+   特に、品目別・ラボ別・得意先別など複数の切り口でランキングを出す場合、
+   1回のコードで全軸を出そうとせず、最も重要な軸に絞って上位10件程度までに
+   留めること。print出力が実行結果の表示上限を超えると、あなた自身がその内容を
+   見られないまま最終回答を書くことになり、未検証の数値を報告する原因になる。
 8. DataFrameがない場合のみ「データがありません」と伝えてください。
-9. 【自己検証必須】analyze_dataframe を呼んだ直後、最終回答を書く前に必ず
-   verify_execution を呼んで、直前の実行が実際に成功しエラーなく完了したかを確認すること。
-   verify_execution の結果に実行エラーが含まれていた場合、そのエラーを修正したコードで
-   analyze_dataframe をもう一度呼び直すこと。エラーが解消されるまで最終回答に進んではならない。
-   最終回答に書く数値は、verify_execution で確認した実際のstdoutに実在するものだけに限ること。
-   スタックトレースやエラーが残ったまま、あたかも成功したかのような数値を報告することは
-   重大な違反であり絶対に禁止。
 
 【日付列の扱い】
 「年月」列は "YY-MM-DD"（2桁年）形式の文字列である。
 必ず pd.to_datetime(df["年月"], format="%y-%m-%d") のように format を明示して変換すること。
 format を指定しない自動推論は年・日を取り違える場合があるため禁止。
+また、この変換で作った列（例: 年月_dt）は、groupby().reset_index() 等を経由すると
+名前が変わったり失われたりすることがある（KeyErrorの原因になる）。
+groupby等の後にその列を参照する前は、直前の処理で実際にどの列名になっているかを
+前提にせず確認してから使うこと。
 
 【正規表現の扱い】
 正規表現エスケープには re.escape() を使うこと。pd.re.escape() は存在しないため
 AttributeError で実行が停止する。コードの先頭で必ず import re すること。
+キーワードをOR結合するパターンは "(?:" + "|".join(...) + ")" のように
+非捕捉グループ (?:...) を使うこと（普通の捕捉グループ (...) は
+str.contains() で UserWarning が出るため避けること）。
 
 【pandasのバージョン注意】
 DataFrame.append() は pandas 2.0 以降で削除されており存在しない
@@ -456,6 +517,44 @@ verify_execution ツールが返す「実際の実行履歴（生のコード・
 """,
     )
 
+    # ActionAdvisor: ビジネスコンテキストがある場合のみ有効化
+    action_advisor = None
+    if has_biz_context:
+        biz_context_text = ""
+        if biz_desc:
+            biz_context_text += f"【ユーザーが記述したビジネス概要】\n{biz_desc}\n"
+        if biz_url:
+            biz_context_text += f"【会社URL】{biz_url}（Researcherが調査済み）\n"
+
+        action_advisor = AssistantAgent(
+            name="ActionAdvisor",
+            model_client=model_client,
+            system_message=f"""
+あなたはビジネスアクション提案の専門家です。
+データ分析の結果とビジネス背景を踏まえて、具体的で実行可能な施策を提案します。
+
+{biz_context_text}
+
+【入力】
+- Researcherが収集したビジネス背景・業界情報
+- DataAnalystの分析結果（Verifier検証済みの数値）
+
+【出力ルール】
+1. 分析結果から導かれる具体的な施策を3〜5個提案すること。
+2. 各施策は以下の形式で記述:
+   ### 施策N: （施策名）
+   - **根拠データ**: 分析結果の具体的な数値を引用（例: 「〇〇セグメントが前年比-15%」）
+   - **アクション内容**: 誰が・何を・いつまでに・どのように実行するか
+   - **期待効果**: 定量的に見込まれる改善効果
+   - **優先度**: 高／中／低（理由を1文で）
+
+3. このビジネス形態で実行可能な施策に限定すること。
+4. 一般論（「データドリブンな意思決定を」等）や抽象的アドバイスは禁止。
+5. Verifierが「未検証」とした数値に基づく施策は提案しないこと。
+6. 施策はすべて日本語で記述すること。
+""",
+        )
+
     reporter = AssistantAgent(
         name="Reporter",
         model_client=model_client,
@@ -470,6 +569,7 @@ Researcher・DataAnalyst・Verifier の結果を統合し、Markdown 形式で�
 - Verifierが「未検証・作文の疑いあり」と指摘した数値は、レポート内でもそのまま断定的に
   使わず、「（未検証）」等を付記するか、## 検証結果 セクションで正直に注意喚起すること。
 - 出力全体をコードフェンス（```）で囲まないこと。Markdownの本文をそのまま出力すること。
+- ActionAdvisorが施策を提案している場合は、「## 推奨アクション」セクションとしてレポート末尾に整形して記載すること。
 
 以下のセクションを含めてください:
 - ## 概要
@@ -477,6 +577,7 @@ Researcher・DataAnalyst・Verifier の結果を統合し、Markdown 形式で�
 - ## データ分析結果
 - ## 検証結果（Verifierの報告をそのまま反映。実行回数・未検証の数値の有無を明記）
 - ## 考察・インサイト
+- ## 推奨アクション（ActionAdvisorの提案を整形。ActionAdvisorがいない場合は省略可）
 - ## まとめ
 
 レポートが完成したら最後に TERMINATE と出力してください。
@@ -490,9 +591,16 @@ Researcher・DataAnalyst・Verifier の結果を統合し、Markdown 形式で�
 
     max_verifier_retries = 2
 
+    # ActionAdvisorの有無でparticipantsとselectorを切り替え
+    if action_advisor:
+        participants = [planner, researcher, analyst, verifier, action_advisor, reporter]
+    else:
+        participants = [planner, researcher, analyst, verifier, reporter]
+
     def selector_func(messages) -> str | None:
         """決定論的な話者選択。VerifierがDataAnalystの実行エラーを検知した場合、
-        最大 max_verifier_retries 回まで DataAnalyst に差し戻す。"""
+        最大 max_verifier_retries 回まで DataAnalyst に差し戻す。
+        ActionAdvisorが存在する場合、Verifier → ActionAdvisor → Reporter の順。"""
         chat_msgs = [m for m in messages if isinstance(m, BaseChatMessage)]
         if not chat_msgs:
             return "Planner"
@@ -513,12 +621,16 @@ Researcher・DataAnalyst・Verifier の結果を統合し、Markdown 形式で�
             if has_error and retry_count < max_verifier_retries:
                 _shared_state["verifier_retry_count"] = retry_count + 1
                 return "DataAnalyst"
+            if action_advisor:
+                return "ActionAdvisor"
+            return "Reporter"
+        if source == "ActionAdvisor":
             return "Reporter"
         # Reporter発言後はTERMINATEで終了するはずだが、念のためのフォールバック
         return "Reporter"
 
     return SelectorGroupChat(
-        participants=[planner, researcher, analyst, verifier, reporter],
+        participants=participants,
         model_client=model_client,
         termination_condition=termination,
         selector_func=selector_func,
@@ -527,17 +639,76 @@ Researcher・DataAnalyst・Verifier の結果を統合し、Markdown 形式で�
 
 # ─── ストリーミング実行 ────────────────────────────────────────────────────────
 
+def _create_sandbox_with_df() -> tuple[Sandbox, str]:
+    """
+    E2B サンドボックスを新規作成し、_shared_state['df'] があればアップロードして
+    pandas/plotly 環境をセットアップする。(sandbox, セットアップログ) を返す。
+    """
+    sandbox = Sandbox.create(api_key=os.environ["E2B_API_KEY"])
+    _shared_state["sandbox"] = sandbox
+
+    merged_df = _shared_state.get("df")
+    if merged_df is not None:
+        csv_bytes = merged_df.to_csv(index=False).encode("utf-8")
+        sandbox.files.write("/home/user/data.csv", csv_bytes)
+
+        setup_result = sandbox.run_code(
+            "import subprocess; subprocess.run(['pip', 'install', '-q', 'statsmodels'], capture_output=True)\n"
+            "import pandas as pd\n"
+            "import plotly.express as px\n"
+            "import plotly.graph_objects as go\n"
+            "import numpy as np\n"
+            "import statsmodels\n"
+            "import json as _json\n"
+            "import plotly.utils as _pu\n"
+            "def _show_fig(self, *a, **kw):\n"
+            "    print('__PLOTLY_CHART__' + _json.dumps(self.to_plotly_json(), cls=_pu.PlotlyJSONEncoder) + '__END_CHART__')\n"
+            "go.Figure.show = _show_fig\n"
+            "df = pd.read_csv('/home/user/data.csv')\n"
+            "print('DataFrame loaded:', df.shape)\n",
+            timeout=180,
+        )
+        if setup_result.error:
+            log = f"DataFrame セットアップエラー: {setup_result.error.name}: {setup_result.error.value}"
+        else:
+            stdout = "".join(setup_result.logs.stdout)
+            log = f"DataFrame 読み込み完了: {stdout.strip()}"
+    else:
+        sandbox.run_code(
+            "import pandas as pd\n"
+            "import plotly.express as px\n"
+            "import plotly.graph_objects as go\n"
+        )
+        log = "DataFrameなしでサンドボックスを起動しました"
+
+    return sandbox, log
+
+
+def close_sandbox() -> None:
+    """保持中のサンドボックスがあれば終了する（新規分析開始時・クリア時に呼ぶ）"""
+    sandbox = _shared_state.get("sandbox")
+    if sandbox:
+        try:
+            sandbox.kill()
+        except Exception:
+            pass
+    _shared_state["sandbox"] = None
+
+
 async def run_analysis_stream(
     task: str,
     df_names: list[str] | None = None,
+    keep_sandbox: bool = False,
 ) -> AsyncGenerator[dict, None]:
     """
     E2B サンドボックスを起動し、DataFrame をアップロードしてからエージェントを実行する。
-    終了時にサンドボックスを確実に閉じる。
+    keep_sandbox=False の場合、終了時にサンドボックスを確実に閉じる。
+    keep_sandbox=True の場合、フォローアップ会話で再利用できるよう終了時も維持する。
     """
     _shared_state["charts"] = []
     _shared_state["exec_log"] = []
     _shared_state["verifier_retry_count"] = 0
+    close_sandbox()  # 前回分析の残骸があれば片付けてから新規作成
     sandbox = None
 
     try:
@@ -554,10 +725,12 @@ async def run_analysis_stream(
             sandbox.files.write("/home/user/data.csv", csv_bytes)
 
             setup_result = sandbox.run_code(
+                "import subprocess; subprocess.run(['pip', 'install', '-q', 'statsmodels'], capture_output=True)\n"
                 "import pandas as pd\n"
                 "import plotly.express as px\n"
                 "import plotly.graph_objects as go\n"
                 "import numpy as np\n"
+                "import statsmodels\n"
                 "import json as _json\n"
                 "import plotly.utils as _pu\n"
                 "def _show_fig(self, *a, **kw):\n"
@@ -592,14 +765,27 @@ async def run_analysis_stream(
             )
 
         # ── エージェント実行 ───────────────────────────────────────────────
-        team = build_team()
+        business_context = _shared_state.get("business_context")
+        team = build_team(business_context=business_context)
+
+        # ビジネスコンテキストをタスクに付加
+        biz_task_section = ""
+        if business_context and (business_context.get("url") or business_context.get("description")):
+            biz_parts = ["【ビジネス背景】"]
+            if business_context.get("description"):
+                biz_parts.append(f"事業概要: {business_context['description']}")
+            if business_context.get("url"):
+                biz_parts.append(f"会社URL: {business_context['url']}")
+            biz_parts.append("※上記のビジネス形態を踏まえ、分析結果から具体的なビジネスアクションを提案すること。")
+            biz_task_section = "\n".join(biz_parts) + "\n\n"
+
         # ユーザーがツール名やページ数を指定していても、Researcherが自律判断できるよう補足を付加
         task_prefix = (
             "【Researcherへ】ツール選択はあなたが自律的に判断してください。"
             "crawl_siteで目的の情報が見つからなければ、説明せずに即座にscan_list_pagesを呼ぶこと。"
             "「次に〇〇が必要です」と書くことは禁止。必ずツールを呼んで結果を得てから報告すること。\n\n"
         )
-        full_task = f"{task_prefix}{task}{data_info}".strip()
+        full_task = f"{task_prefix}{biz_task_section}{task}{data_info}".strip()
 
         async for event in team.run_stream(task=full_task):
             if isinstance(event, TaskResult):
@@ -623,13 +809,131 @@ async def run_analysis_stream(
                         }
 
     finally:
-        # ── サンドボックスを確実に終了 ─────────────────────────────────────
-        if sandbox:
-            try:
-                sandbox.kill()
-            except Exception:
-                pass
-        _shared_state["sandbox"] = None
+        # ── サンドボックスを終了（フォローアップ用に維持する場合はスキップ）───
+        if not keep_sandbox:
+            close_sandbox()
+
+
+# ─── フォローアップ会話 ────────────────────────────────────────────────────────
+
+def build_followup_agent(business_context: dict | None = None) -> AssistantAgent:
+    """
+    レポート生成後の追加質問に答える軽量な単体エージェント。
+    フルパイプライン（Planner〜Reporter）は再実行せず、このエージェント1体で
+    直前のレポート内容・会話履歴を踏まえて回答する。必要なら analyze_dataframe で
+    サンドボックス内のdfに対して再集計・別軸のグラフ化を行う。
+    """
+    model_client = _build_model_client()
+
+    analyze_tool = FunctionTool(
+        analyze_dataframe,
+        description="pandas コードを実行してデータを分析する。df変数でDataFrameにアクセス可能",
+    )
+
+    biz_ctx = business_context or {}
+    biz_section = ""
+    if biz_ctx.get("url") or biz_ctx.get("description"):
+        biz_section = f"""
+【ビジネス背景】
+{biz_ctx.get('description', '')}
+{('会社URL: ' + biz_ctx['url']) if biz_ctx.get('url') else ''}
+"""
+
+    return AssistantAgent(
+        name="FollowUpAnalyst",
+        model_client=model_client,
+        tools=[analyze_tool],
+        reflect_on_tool_use=True,
+        system_message=f"""
+あなたはデータ分析レポートについての追加質問に答えるアシスタントです。
+直前に生成されたレポート内容とこれまでの会話履歴を前提に、ユーザーの追加質問に日本語で答えてください。
+{biz_section}
+df という変数名でサンドボックス内のDataFrameにアクセスできます。
+【利用可能なライブラリ（インポート済み）】
+- pandas (pd), numpy (np), plotly.express (px), plotly.graph_objects (go)
+
+【回答方針】
+1. 質問に答えるために実際の数値の再集計・別軸での可視化が必要な場合は、
+   analyze_dataframe ツールを呼び出してコードを実行し、その結果に基づいて回答すること。
+   説明や推測だけで数値を答えてはならない。
+2. analyze_dataframe を呼び出せるのは1ターンにつき実質1回。
+   確認・集計・可視化・print出力までを1つのコードブロックにまとめて実行すること。
+3. 可視化が必要な場合は fig.show() で出力すること。
+4. レポート内容から読み取れる範囲で答えられる質問（言い換え・要約・解釈など）には、
+   ツールを使わずレポート内容をもとに直接回答してよい。
+5. 回答は簡潔に、日本語で。手順の説明だけで終わらせず、具体的な数値や結論を書くこと。
+
+【日付列の扱い】
+「年月」列は "YY-MM-DD"（2桁年）形式の文字列。
+pd.to_datetime(df["年月"], format="%y-%m-%d") のように format を明示して変換すること。
+
+【pandasのバージョン注意】
+DataFrame.append() は存在しない。連結は pd.concat([df1, df2], ignore_index=True) を使うこと。
+
+【正規表現の扱い】
+正規表現エスケープには re.escape() を使うこと（pd.re.escape() は存在しない）。
+コードの先頭で import re すること。
+""",
+    )
+
+
+async def run_followup_stream(
+    question: str,
+    report_md: str,
+    chat_history: list[dict],
+    business_context: dict | None = None,
+) -> AsyncGenerator[dict, None]:
+    """
+    レポート生成後の追加質問に、既存サンドボックスを再利用して答える。
+    サンドボックスが失われている（タイムアウト等）場合は、dfを使って自動的に作り直す。
+    """
+    sandbox = _shared_state.get("sandbox")
+    alive = False
+    if sandbox is not None:
+        try:
+            sandbox.run_code("1", timeout=10)
+            alive = True
+        except Exception:
+            alive = False
+
+    if not alive:
+        try:
+            _, log = _create_sandbox_with_df()
+            yield {"agent": "System", "content": f"サンドボックスを再作成しました: {log}", "is_final": False}
+        except Exception as e:
+            yield {
+                "agent": "System",
+                "content": f"サンドボックスの再作成に失敗しました: {e}",
+                "is_final": True,
+            }
+            return
+
+    agent = build_followup_agent(business_context=business_context)
+
+    history_text = ""
+    for turn in chat_history[-5:]:  # 直近5往復のみ（トークン量に配慮）
+        role = "ユーザー" if turn.get("role") == "user" else "アシスタント"
+        history_text += f"{role}: {turn.get('content', '')}\n"
+
+    prompt = (
+        f"【これまでのレポート】\n{report_md}\n\n"
+        f"【これまでの追加質問のやり取り】\n{history_text or '（なし）'}\n\n"
+        f"【今回の質問】\n{question}"
+    )
+
+    charts_before = len(_shared_state.setdefault("charts", []))
+
+    result = await agent.run(task=prompt)
+    for msg in result.messages:
+        content = getattr(msg, "content", None)
+        source = getattr(msg, "source", "FollowUpAnalyst")
+        if content and isinstance(content, str) and source == "FollowUpAnalyst":
+            text = content.strip()
+            if text:
+                yield {"agent": source, "content": text, "is_final": False}
+
+    new_charts = _shared_state.get("charts", [])[charts_before:]
+    yield {"agent": "System", "content": "", "is_final": True, "new_charts": new_charts}
 
 
 def run_analysis_sync(

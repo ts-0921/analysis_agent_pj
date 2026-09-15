@@ -12,7 +12,7 @@ import plotly.graph_objects as go
 import plotly.io as pio
 import streamlit as st
 
-from analyst import run_analysis_stream, _shared_state
+from analyst import run_analysis_stream, run_followup_stream, close_sandbox, _shared_state
 from report import build_report
 
 st.set_page_config(
@@ -46,14 +46,29 @@ st.markdown("""
 # ─── サイドバー ────────────────────────────────────────────────────────────────
 with st.sidebar:
     st.divider()
+    st.header("🏢 ビジネスコンテキスト")
+    biz_description = st.text_area(
+        "ビジネス概要（業種・事業モデル・顧客層・KPIなど）",
+        value="",
+        height=100,
+        placeholder="例: BtoB臨床検査受託事業。主要顧客は病院・クリニック。KPIは受注件数・粗利率。",
+        help="分析結果から具体的なビジネスアクションを提案する際に活用します",
+    )
+
+    st.divider()
     st.header("🌐 Web参照URL")
     web_urls_text = st.text_area(
         "参照するURL（1行に1つ、空欄でスキップ）",
-        value="https://test-directory.srl.info/akiruno/",
+        value="https://www.hugp.com/\nhttps://test-directory.srl.info/akiruno/",
         height=100,
-        help="エージェントがこれらのURLの内容を取得して分析に活用します",
+        help="エージェントがこれらのURLの内容を取得して分析に活用します。1行目は会社URLとしてビジネス理解にも使われます。",
     )
     web_urls = [u.strip() for u in web_urls_text.splitlines() if u.strip()]
+    biz_url = web_urls[0] if web_urls else ""
+    _shared_state["business_context"] = {
+        "url": biz_url,
+        "description": biz_description.strip(),
+    }
 
     st.divider()
     st.header("📂 データアップロード")
@@ -187,6 +202,7 @@ for key, default in [
     ("report_md", None),
     ("last_task", ""),
     ("charts", []),
+    ("followup_messages", []),
 ]:
     if key not in st.session_state:
         st.session_state[key] = default
@@ -219,9 +235,11 @@ with col3:
         )
 
 if clear_btn:
+    close_sandbox()
     st.session_state["agent_messages"] = []
     st.session_state["report_md"] = None
     st.session_state["charts"] = []
+    st.session_state["followup_messages"] = []
     st.rerun()
 
 
@@ -247,6 +265,7 @@ if run_btn and task_input:
     st.session_state["last_task"] = full_task
     st.session_state["agent_messages"] = []
     st.session_state["report_md"] = None
+    st.session_state["followup_messages"] = []
 
     st.divider()
     st.subheader("💬 エージェントの対話")
@@ -259,6 +278,7 @@ if run_btn and task_input:
         async for msg in run_analysis_stream(
             task=full_task,
             df_names=df_names or None,
+            keep_sandbox=True,
         ):
             st.session_state["agent_messages"].append(msg)
             _render_log_message(msg, container=stream_container)
@@ -331,3 +351,61 @@ if st.session_state["report_md"]:
     st.subheader("📄 生成レポート")
     with st.container():
         st.markdown(st.session_state["report_md"])
+
+
+# ─── フォローアップ会話 ─────────────────────────────────────────────────────────
+def _render_followup_charts(charts: list[dict]) -> None:
+    for i, chart in enumerate(charts):
+        if chart["type"] == "plotly":
+            try:
+                chart_data = json.loads(chart["json"]) if isinstance(chart["json"], str) else chart["json"]
+                fig = go.Figure(data=chart_data.get("data", []), layout=chart_data.get("layout", {}))
+                st.plotly_chart(fig, use_container_width=True, key=f"followup_chart_{id(charts)}_{i}")
+            except Exception as e:
+                st.warning(f"グラフの描画に失敗しました: {e}")
+        elif chart["type"] == "plotly_html":
+            st.components.v1.html(chart["html"], height=500, scrolling=True)
+        elif chart["type"] == "matplotlib":
+            try:
+                st.image(base64.b64decode(chart["b64"]), use_container_width=True)
+            except Exception as e:
+                st.warning(f"グラフの描画に失敗しました: {e}")
+
+
+if st.session_state["report_md"]:
+    st.divider()
+    st.subheader("💬 レポートについて質問する")
+
+    for turn in st.session_state["followup_messages"]:
+        with st.chat_message(turn["role"]):
+            st.markdown(turn["content"])
+            if turn.get("charts"):
+                _render_followup_charts(turn["charts"])
+
+    followup_question = st.chat_input("レポートについて追加で質問する")
+    if followup_question:
+        st.session_state["followup_messages"].append({"role": "user", "content": followup_question})
+
+        async def stream_followup():
+            answer_parts = []
+            new_charts = []
+            async for msg in run_followup_stream(
+                question=followup_question,
+                report_md=st.session_state["report_md"],
+                chat_history=st.session_state["followup_messages"][:-1],
+                business_context=_shared_state.get("business_context"),
+            ):
+                if msg.get("is_final"):
+                    new_charts.extend(msg.get("new_charts", []))
+                elif msg.get("content"):
+                    answer_parts.append(msg["content"])
+            return answer_parts, new_charts
+
+        with st.spinner("回答を生成中..."):
+            answer_parts, new_charts = asyncio.run(stream_followup())
+
+        answer_text = "\n\n".join(answer_parts) if answer_parts else "回答を生成できませんでした。"
+        st.session_state["followup_messages"].append(
+            {"role": "assistant", "content": answer_text, "charts": new_charts}
+        )
+        st.rerun()
